@@ -1,324 +1,179 @@
 <#
 .SYNOPSIS
-Detects whether DeskBox (v1.6.0+) is installed and running on Windows, resolves the exact MCP command,
-and optionally downloads, SHA256-verifies, installs, and starts DeskBox from the official GitHub Release.
-
+Find DeskBox and discover the local MCP catalog without reading user records.
 .DESCRIPTION
-Designed for AI Agents (Claude Code, Codex, Cursor, VS Code Copilot, Windsurf, Trae, Antigravity, OpenCode, DeepSeek Harness `dsh`).
-- Run without flags to inspect installation status and get the exact MCP command JSON.
-- Run with -StartHost to start the DeskBox desktop host if installed but not running.
-- Run with -Install -StartHost (ONLY after asking user confirmation) to download the latest official
-  DeskBox installer for the current CPU architecture (x64/arm64), verify its SHA-256 checksum,
-  install it silently, start the desktop host, and output the MCP configuration JSON.
+Default: local discovery only. Pass -DeskBoxPath for a trusted portable or test build.
+Use -StartHost when the user wants to open DeskBox. -Install downloads and installs
+a verified official release only if no existing installation was found.
 #>
 [CmdletBinding()]
 param(
-    [switch]$Install,
+    [string]$DeskBoxPath,
     [switch]$StartHost,
-    [switch]$OpenReleasePage
+    [switch]$Install,
+    [switch]$OpenReleasePage,
+    [ValidateRange(1000,60000)][int]$TimeoutMs = 10000
 )
-
 $ErrorActionPreference = 'Stop'
-$DeskBoxAppId = '{5E052824-3456-427E-9759-3BCAE078A1D3}_is1'
-$GitHubRepo = 'Tianyu199509/DeskBox'
-$LatestReleaseApi = "https://api.github.com/repos/$GitHubRepo/releases/latest"
-$ReleasesHtmlUrl = "https://github.com/$GitHubRepo/releases/latest"
+$ProgressPreference = 'SilentlyContinue'
+[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+. "$PSScriptRoot/deskbox-probe.ps1"
+. "$PSScriptRoot/deskbox-install.ps1"
 
 function Find-DeskBoxInstallation {
-    # 1. Check running DeskBox process first
-    $aliasPath = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\deskbox.exe'
-    $runningProc = Get-Process -Name 'DeskBox' -ErrorAction SilentlyContinue |
-        Where-Object { $_.Path -and (Test-Path $_.Path) } |
-        Select-Object -First 1
-    if ($runningProc) {
-        $path = $runningProc.Path
-        $isStore = $path -like '*\WindowsApps\*'
-        # For Microsoft Store packages, always invoke the App Execution Alias rather than the
-        # protected Program Files\WindowsApps binary so MSIX package identity & ACLs work cleanly.
-        $resolvedExe = if ($isStore -and (Test-Path $aliasPath)) { $aliasPath } else { $path }
-        return @{
-            Installed = $true
-            Channel   = if ($isStore) { 'store' } else { 'direct' }
-            ExePath   = $resolvedExe
+    param([string]$ExplicitPath)
+    $aliasFile = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\deskbox.exe'
+    if ($ExplicitPath) {
+        $path = Resolve-DeskBoxBinary $ExplicitPath
+        if ($path -ieq $aliasFile) { return @{channel='store'; path=$path} }
+        if ($path -match '\\WindowsApps\\') { return @{channel='store'; issue='store_alias_disabled'} }
+        return @{channel='direct'; path=$path}
+    }
+    $registered = @{}
+    $id = '{5E052824-3456-427E-9759-3BCAE078A1D3}_is1'
+    foreach ($base in 'HKCU:\Software','HKLM:\Software','HKLM:\Software\WOW6432Node') {
+        $uninstall = "$base\Microsoft\Windows\CurrentVersion\Uninstall\$id"
+        $dir = (Get-ItemProperty -LiteralPath $uninstall -ErrorAction SilentlyContinue).InstallLocation
+        if ($dir -and $dir -match '^[A-Za-z]:\\') {
+            $file = Join-Path $dir 'DeskBox.exe'
+            if (Test-Path -LiteralPath $file -PathType Leaf) { $registered[$file] = 'direct' }
         }
     }
-
-    # 2. Check Microsoft Store App Execution Alias + AppxPackage
-    $appx = Get-AppxPackage -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -like '*DeskBox*' -or $_.PackageFamilyName -like '*DeskBox*' } |
-        Select-Object -First 1
-    if ($appx -and (Test-Path $aliasPath)) {
-        return @{
-            Installed = $true
-            Channel   = 'store'
-            ExePath   = $aliasPath
+    foreach ($dir in "$env:LOCALAPPDATA\Programs", $env:ProgramFiles, $env:ProgramW6432) {
+        if (-not $dir) { continue }
+        $file = Join-Path $dir 'DeskBox\DeskBox.exe'
+        if ((Test-Path -LiteralPath $file -PathType Leaf) -and
+            (Get-Item -LiteralPath $file).VersionInfo.ProductName -eq 'DeskBox') {
+            $registered[$file] = 'direct'
         }
     }
-
-    # 3. Check Inno Setup Uninstall Registry (handles custom installation directories)
-    $regPaths = @(
-        "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$DeskBoxAppId",
-        "HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\$DeskBoxAppId",
-        "HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\$DeskBoxAppId"
-    )
-    foreach ($regPath in $regPaths) {
-        if (Test-Path $regPath) {
-            $props = Get-ItemProperty -LiteralPath $regPath -ErrorAction SilentlyContinue
-            if ($props -and $props.InstallLocation) {
-                $candidate = Join-Path $props.InstallLocation.TrimEnd('\') 'DeskBox.exe'
-                if (Test-Path $candidate) {
-                    return @{
-                        Installed = $true
-                        Channel   = 'direct'
-                        ExePath   = $candidate
-                    }
-                }
-            }
-        }
+    $store = $false
+    if (Get-Command Get-AppxPackage -ErrorAction SilentlyContinue) {
+        try { $store = [bool](Get-AppxPackage -Name 'D1FC332A.DeskBoxWidgets' -ErrorAction Stop) } catch {}
     }
-
-    # 4. Check standard Direct install directories
-    $candidates = @(
-        (Join-Path $env:LOCALAPPDATA 'Programs\DeskBox\DeskBox.exe'),
-        (Join-Path $env:ProgramFiles 'DeskBox\DeskBox.exe')
-    )
-    foreach ($candidate in $candidates) {
-        if ($candidate -and (Test-Path $candidate)) {
-            return @{
-                Installed = $true
-                Channel   = 'direct'
-                ExePath   = $candidate
-            }
-        }
+    $hasAlias = Test-Path -LiteralPath $aliasFile -PathType Leaf
+    if ($hasAlias) { $registered[$aliasFile] = 'store' }
+    # An arbitrary process called DeskBox.exe is not authority to execute that binary.
+    $portable = @()
+    foreach ($proc in Get-Process -Name DeskBox -ErrorAction SilentlyContinue) {
+        if (-not $proc.Path -or $registered.ContainsKey($proc.Path)) { continue }
+        if ($proc.Path -like '*\WindowsApps\D1FC332A.DeskBoxWidgets_*\*') { $store = $true }
+        else { $portable += $proc.Path }
     }
-
-    return @{
-        Installed = $false
-        Channel   = 'none'
-        ExePath   = $null
+    if ($registered.Count -eq 0 -and $store) { return @{channel='store';issue='store_alias_disabled'} }
+    if ($registered.Count -eq 0 -and $portable.Count -eq 0) { return @{channel='none';issue='not_installed'} }
+    if ($registered.Count -ne 1 -or $portable.Count -gt 0) {
+        return @{channel='unknown';issue='choose_installation';candidates=@(@($registered.Keys) + $portable | Sort-Object -Unique)}
     }
+    $file = @($registered.Keys)[0]
+    return @{channel=$registered[$file];path=(Resolve-DeskBoxBinary $file)}
 }
 
-function Get-ExeVersionInfo([string]$exePath) {
+function Get-DeskBoxHost {
+    param([string]$Binary)
     try {
-        $vi = (Get-Item -LiteralPath $exePath).VersionInfo
-        if ($vi -and $vi.ProductVersion) {
-            $clean = ($vi.ProductVersion -split '\+')[0].Trim()
-            return $clean
+        $status = ConvertFrom-Json -InputObject (Invoke-DeskBoxRead $Binary status $TimeoutMs)
+        if ($status.ok -eq $true -and $status.result.status -ceq 'online') {
+            return @{state='online'; version=$status.result.appVersion; toolCount=$status.result.toolsCount;
+                     contract=$status.result.mcpContractVersion; pid=$status.result.pid}
         }
-    } catch { }
-    return 'unknown'
+        if ($status.ok -eq $false -and $status.error -match 'offline') { return @{state='offline'} }
+    } catch {}
+    return @{state='unknown'}
 }
 
-function Test-McpSupported([string]$exePath) {
-    try {
-        $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-        $psi = New-Object System.Diagnostics.ProcessStartInfo($exePath, '--mcp')
-        $psi.UseShellExecute = $false
-        $psi.RedirectStandardInput = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
-        $psi.StandardOutputEncoding = $utf8NoBom
-        $p = [System.Diagnostics.Process]::Start($psi)
-        $payload = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}' + "`n" +
-                   '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"deskbox_get_studio_context","arguments":{"includeManifest":false}}}' + "`n" +
-                   '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"deskbox_list_widgets","arguments":{}}}' + "`n"
-        $bytes = $utf8NoBom.GetBytes($payload)
-        $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
-        $p.StandardInput.BaseStream.Flush()
-        $p.StandardInput.Close()
-        $out = $p.StandardOutput.ReadToEnd()
-        $p.WaitForExit(4000) | Out-Null
-        $lines = $out -split "`r?`n" | Where-Object { $_ -ne '' }
-        if ($lines.Count -ge 1) {
-            $initDoc = $lines[0] | ConvertFrom-Json
-            $mcpOk = [bool]($initDoc.result.serverInfo.name -eq 'deskbox')
-            $pipeOnline = $false
-            foreach ($line in ($lines | Select-Object -Skip 1)) {
-                $callDoc = $line | ConvertFrom-Json
-                if ($callDoc.id -eq 2 -and $callDoc.result -and ($callDoc.result.isError -ne $true) -and $callDoc.result.content.Count -ge 1) {
-                    try {
-                        $ctxJson = $callDoc.result.content[0].text | ConvertFrom-Json
-                        if ($null -ne $ctxJson.hostOnline) {
-                            $pipeOnline = [bool]$ctxJson.hostOnline
-                            break
-                        }
-                    } catch { }
-                }
-                if ($callDoc.id -eq 3 -and $callDoc.result -and ($callDoc.result.isError -eq $false) -and $callDoc.result.content.Count -ge 1) {
-                    try {
-                        $listJson = $callDoc.result.content[0].text | ConvertFrom-Json
-                        $pipeOnline = ($listJson.status -ne 'offline-disk-scan')
-                    } catch {
-                        $pipeOnline = $true
-                    }
-                }
-            }
-            return @{
-                McpSupported = $mcpOk
-                PipeOnline   = $pipeOnline
-            }
-        }
-    } catch { }
-    return @{
-        McpSupported = $false
-        PipeOnline   = $false
+function Get-ConnectionState {
+    param($Catalog, $Desktop)
+    if ($Desktop.state -eq 'start_failed') { return 'host_start_failed' }
+    if ($Desktop.state -eq 'offline') { return 'host_offline' }
+    if ($Desktop.state -ne 'online' -or -not $Desktop.version -or $null -eq $Desktop.toolCount) { return 'host_unknown' }
+    if ($Catalog.serverVersion -cne $Desktop.version -or $Catalog.tools.Length -ne $Desktop.toolCount) {
+        return 'host_mismatch'
     }
+    return 'ready'
 }
 
-function Resolve-OsArch {
-    try {
-        $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString()
-        if ($osArch -eq 'Arm64') { return 'arm64' }
-        if ($osArch -eq 'X64') { return 'x64' }
-    } catch { }
-    if ($env:PROCESSOR_ARCHITEW6432 -eq 'ARM64' -or $env:PROCESSOR_ARCHITECTURE -eq 'ARM64') {
-        return 'arm64'
+function Get-DeskBoxSetup {
+    $actions = @{
+        not_installed='Ask before installing DeskBox. Use -Install -StartHost after approval or install from Microsoft Store.'
+        choose_installation='Select the intended trusted local DeskBox.exe and repeat with -DeskBoxPath. Do not guess or replace an existing installation.'
+        store_alias_disabled='Enable the DeskBox app execution alias in Windows Settings, then retry. Do not install a second copy.'
+        invalid_path='Provide the absolute local path to an existing trusted DeskBox.exe.'
+        install_failed='Installation did not complete. Check the official release or install from Microsoft Store. Do not bypass verification.'
+        probe_failed='Could not verify the MCP server. Check the path and retry. A failed probe is not proof that an upgrade is needed.'
+        host_offline='MCP discovery succeeded. Open DeskBox or use -StartHost, then check again before desktop operations.'
+        host_start_failed='MCP discovery succeeded but Windows could not start DeskBox. Open the app manually and retry.'
+        host_unknown='MCP discovery succeeded but desktop status is unknown. Check the desktop app and retry.'
+        host_mismatch='The desktop app and MCP server differ. Save open work, select matching builds and reconnect before desktop operations.'
+        ready='Reuse or register the stdio server with this command and args. Verify tools/list from the client before reporting success.'
     }
-    return 'x64'
-}
-
-function Install-LatestDeskBox {
-    $arch = Resolve-OsArch
-    $headers = @{ 'User-Agent' = 'DeskBox-Agent-Bootstrap/1.6' }
-    $release = Invoke-RestMethod -Uri $LatestReleaseApi -Headers $headers -TimeoutSec 20
-
-    $exeAsset = $release.assets |
-        Where-Object { $_.name -match "^DeskBox_Setup_.*_${arch}\.exe$" } |
-        Select-Object -First 1
-    $shaAsset = $release.assets |
-        Where-Object { $_.name -eq "$($exeAsset.name).sha256" } |
-        Select-Object -First 1
-
-    if (-not $exeAsset) {
-        throw "Could not find installer asset for architecture '$arch' in release $($release.tag_name)."
-    }
-
-    $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) "deskbox-bootstrap-$([Guid]::NewGuid().ToString('N'))"
-    New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
-    try {
-        $installerPath = Join-Path $tempDir $exeAsset.name
-        Invoke-WebRequest -Uri $exeAsset.browser_download_url -Headers $headers -OutFile $installerPath -TimeoutSec 180
-
-        # Verify SHA-256 checksum before executing installer
-        $actualHash = (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        $expectedHash = $null
-        if ($exeAsset.digest -and $exeAsset.digest -match '^sha256:([0-9a-fA-F]{64})$') {
-            $expectedHash = $Matches[1].ToLowerInvariant()
-        } elseif ($shaAsset) {
-            $shaText = Invoke-RestMethod -Uri $shaAsset.browser_download_url -Headers $headers -TimeoutSec 15
-            if ($shaText -match '([0-9a-fA-F]{64})') {
-                $expectedHash = $Matches[1].ToLowerInvariant()
-            }
-        }
-
-        if (-not $expectedHash) {
-            throw "Refusing to run installer without a verifiable SHA-256 checksum from official release metadata."
-        }
-        if ($actualHash -ne $expectedHash) {
-            throw "SHA-256 mismatch for $($exeAsset.name): expected $expectedHash, got $actualHash."
-        }
-
-        $proc = Start-Process -FilePath $installerPath -ArgumentList @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') -Wait -PassThru
-        if ($proc.ExitCode -ne 0) {
-            throw "DeskBox installer exited with code $($proc.ExitCode)."
-        }
-    } finally {
-        Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
-    }
-}
-
-if ($OpenReleasePage) {
-    Start-Process $ReleasesHtmlUrl | Out-Null
-}
-
-$info = Find-DeskBoxInstallation
-$probe = if ($info.Installed) { Test-McpSupported -exePath $info.ExePath } else { @{ McpSupported = $false; PipeOnline = $false } }
-
-if ($Install) {
-    if (-not $info.Installed) {
-        Install-LatestDeskBox
-        $info = Find-DeskBoxInstallation
-        $probe = if ($info.Installed) { Test-McpSupported -exePath $info.ExePath } else { @{ McpSupported = $false; PipeOnline = $false } }
-    } elseif (-not $probe.McpSupported -and $info.Channel -eq 'direct') {
-        # Upgrade outdated (< v1.6.0) Direct installation in place; never install Direct alongside an outdated Store install.
-        Install-LatestDeskBox
-        $info = Find-DeskBoxInstallation
-        $probe = if ($info.Installed) { Test-McpSupported -exePath $info.ExePath } else { @{ McpSupported = $false; PipeOnline = $false } }
-    }
-}
-
-if (-not $info.Installed) {
     $result = [ordered]@{
-        installed       = $false
-        channel         = 'none'
-        version         = $null
-        mcpSupported    = $false
-        exePath         = $null
-        mcpCommand      = $null
-        mcpArgs         = @('--mcp')
-        mcpCommandLine  = $null
-        hostRunning     = $false
-        pipeOnline      = $false
-        releasesUrl     = $ReleasesHtmlUrl
-        nextAction      = 'DeskBox is not installed on this PC. Ask the user for confirmation first, then run this script with -Install -StartHost to download, SHA256-verify, install, and launch DeskBox automatically, or pass -OpenReleasePage for manual installation.'
+        status='not_installed'; installed=$false; channel='none'; version=$null; exePath=$null
+        mcpSupported=$false; mcpCommand=$null; mcpArgs=@('--mcp'); mcpCommandLine=$null
+        hostRunning=$false; pipeOnline=$false; hostPid=$null; hostVersion=$null; hostToolCount=$null
+        hostContract=$null; protocolVersion=$null; toolCount=0; tools=@(); config=$null
+        releasesUrl='https://github.com/Tianyu199509/DeskBox/releases/latest'; nextAction=$null
     }
-    $result | ConvertTo-Json -Depth 4
-    exit 0
-}
-
-$hostProc = Get-Process -Name 'DeskBox' -ErrorAction SilentlyContinue | Select-Object -First 1
-$hostRunning = [bool]$hostProc
-$hostPid = if ($hostProc) { $hostProc.Id } else { $null }
-
-if ($StartHost -and $probe.McpSupported -and -not $probe.PipeOnline) {
-    if ($info.Channel -eq 'store') {
-        Start-Process 'deskbox.exe' | Out-Null
+    if ($OpenReleasePage) { Start-Process -FilePath $result.releasesUrl | Out-Null }
+    try { $info = Find-DeskBoxInstallation $DeskBoxPath }
+    catch { $info = @{channel='unknown';issue='invalid_path'} }
+    if ($Install -and $info.issue -eq 'not_installed' -and -not $DeskBoxPath) {
+        try {
+            Install-DeskBoxRelease
+            $info = Find-DeskBoxInstallation
+            if ($info.issue -eq 'not_installed') { throw 'installation_not_found' }
+        } catch { $info = @{channel='none';issue='install_failed'} }
+    }
+    $result.channel = $info.channel
+    $result.installed = [bool]$info.path -or $info.channel -eq 'store' -or $info.issue -eq 'choose_installation'
+    $result.exePath = $info.path
+    if ($info.issue) {
+        $result.status = $info.issue
+        if ($info.candidates) { $result['candidates'] = $info.candidates }
     } else {
-        Start-Process -FilePath $info.ExePath | Out-Null
-    }
-
-    for ($i = 0; $i -lt 10; $i++) {
-        Start-Sleep -Milliseconds 500
-        $probe = Test-McpSupported -exePath $info.ExePath
-        if ($probe.PipeOnline) {
-            $hostProc = Get-Process -Name 'DeskBox' -ErrorAction SilentlyContinue | Select-Object -First 1
-            $hostRunning = $true
-            $hostPid = if ($hostProc) { $hostProc.Id } else { $null }
-            break
+        $catalog = $null
+        try { $catalog = Get-DeskBoxCatalog $info.path $TimeoutMs }
+        catch {
+            $result.status = 'probe_failed'
+            $reason = $_.Exception.Message
+            if ($reason -in 'timeout','invalid_response','invalid_server','rpc_error','invalid_cursor','invalid_catalog','empty_catalog') {
+                $result['reason'] = $reason
+            }
+        }
+        if ($catalog) {
+            $result.version = $catalog.serverVersion
+            $result.protocolVersion = $catalog.protocolVersion
+            $result.tools = @($catalog.tools | ForEach-Object { $_.name })
+            $result.toolCount = $result.tools.Count
+            $result.mcpSupported = $true
+            $result.mcpCommand = $info.path
+            $result.mcpCommandLine = '"' + $info.path + '" --mcp'
+            $result.config = @{mcpServers=@{deskbox=@{command=$info.path;args=$result.mcpArgs}}}
+            $desktop = Get-DeskBoxHost $info.path
+            if ($StartHost -and $desktop.state -eq 'offline') {
+                # Opening the interactive app is explicit. Never stop or replace another process.
+                try {
+                    Start-Process -FilePath $info.path | Out-Null
+                    $timer = [Diagnostics.Stopwatch]::StartNew()
+                    do {
+                        Start-Sleep -Milliseconds 500
+                        $desktop = Get-DeskBoxHost $info.path
+                    } while ($desktop.state -eq 'offline' -and $timer.ElapsedMilliseconds -lt $TimeoutMs)
+                } catch { $desktop = @{state='start_failed'} }
+            }
+            $result.pipeOnline = $desktop.state -eq 'online'
+            $result.hostRunning = $result.pipeOnline
+            $result.hostPid = $desktop.pid
+            $result.hostVersion = $desktop.version
+            $result.hostToolCount = $desktop.toolCount
+            $result.hostContract = $desktop.contract
+            $result.status = Get-ConnectionState $catalog $desktop
         }
     }
+    $result.nextAction = $actions[$result.status]
+    return $result
 }
 
-$mcpCommand = if ($info.Channel -eq 'store') { 'deskbox.exe' } else { $info.ExePath }
-$mcpCommandLine = if ($info.Channel -eq 'store') { 'deskbox.exe --mcp' } else { "`"$($info.ExePath)`" --mcp" }
-$version = Get-ExeVersionInfo -exePath $info.ExePath
-
-$nextAction = if (-not $probe.McpSupported) {
-    if ($info.Channel -eq 'store') {
-        'Installed Microsoft Store version of DeskBox is older than v1.6.0 and does not support --mcp. Ask the user to update DeskBox to v1.6.0+ via Microsoft Store (https://apps.microsoft.com/detail/9PBZSNB4D69H) instead of installing a duplicate Direct copy.'
-    } else {
-        'Installed DeskBox version is older than v1.6.0 and does not support --mcp. Ask the user for confirmation, then run this script with -Install -StartHost to upgrade the Direct installation in place to the latest release.'
-    }
-} elseif (-not $probe.PipeOnline) {
-    'DeskBox is installed and supports --mcp, but the desktop host is not running. Run this script with -StartHost or start DeskBox so live desktop widget tools (deskbox_upsert_widget, deskbox_capture_widget_preview, deskbox_push_widget_data) are online.'
-} else {
-    'DeskBox and its Named Pipe host are online. Register the MCP server using mcpCommand and mcpArgs, then call deskbox_get_widget_spec.'
+if ($MyInvocation.InvocationName -ne '.') {
+    Get-DeskBoxSetup | ConvertTo-Json -Depth 10
 }
-
-$result = [ordered]@{
-    installed       = $true
-    channel         = $info.Channel
-    version         = $version
-    mcpSupported    = [bool]$probe.McpSupported
-    exePath         = $info.ExePath
-    mcpCommand      = $mcpCommand
-    mcpArgs         = @('--mcp')
-    mcpCommandLine  = $mcpCommandLine
-    hostRunning     = $hostRunning
-    pipeOnline      = [bool]$probe.PipeOnline
-    hostPid         = $hostPid
-    nextAction      = $nextAction
-}
-
-$result | ConvertTo-Json -Depth 4
