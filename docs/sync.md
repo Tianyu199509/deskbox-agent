@@ -30,7 +30,7 @@ $exe = 'D:\Builds\DeskBox\DeskBox.exe'
 
 ```powershell
 $legacy = 'D:\Builds\1.6.2\DeskBox.exe'
-.\scripts\Sync-DeskBoxAgent.ps1 -DeskBoxPath $exe -BaselineExe $legacy -ExpectedVersion 1.6.3 -Check
+.\scripts\Sync-DeskBoxAgent.ps1 -DeskBoxPath $exe -BaselineExe $legacy -ExpectedVersion 1.6.4 -Check
 .\tests\Test-DeskBoxAgent.ps1 -DeskBoxPath $exe -BaselineExe $legacy
 ```
 
@@ -41,7 +41,7 @@ $legacy = 'D:\Builds\1.6.2\DeskBox.exe'
 每次 DeskBox 发版都用已签名的最终程序和可信的 1.6.2 基线执行以下命令。将版本号和输出目录替换为本次版本及新的空目录。
 
 ```powershell
-.\scripts\Prepare-DeskBoxAgentRelease.ps1 -Version 1.6.3 -DeskBoxPath $exe -BaselineExe $legacy -OutputDirectory "$env:TEMP\deskbox-agent-1.6.3"
+.\scripts\Prepare-DeskBoxAgentRelease.ps1 -Version 1.6.4 -DeskBoxPath $exe -BaselineExe $legacy -OutputDirectory "$env:TEMP\deskbox-agent-1.6.4"
 ```
 
 命令会验证发布者、刷新接口资料、检查旧版兼容性，随后运行测试并生成 Skill 压缩包与 SHA-256。审核中英文指南、授权范围、使用示例和工具差异。确认主程序已正式发布后，再提交 Agent 更新，使用相同版本标签发布经过测试的压缩包。主程序暂缓发布时，Agent 也保持本地候选状态。
