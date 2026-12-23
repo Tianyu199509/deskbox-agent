@@ -147,7 +147,7 @@ function Test-Compatibility {
     param($Old,$New)
     Assert-BackwardCompatible $Old $New
     Assert-True ($Old.tools.Count -eq 8) 'complete 1.6.2 baseline'
-    if ($New.serverVersion -in '1.6.3', '1.6.4') {
+    if ($New.serverVersion -in '1.6.3', '1.6.4', '1.6.5') {
         Assert-True ($New.tools.Count -eq 27) "$($New.serverVersion) catalog"
         $test = $New.tools | Where-Object name -CEQ 'deskbox_test_widget'
         $fields = $test.inputSchema.properties.steps.items.properties

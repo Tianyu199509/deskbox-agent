@@ -16,7 +16,7 @@
 - “把这段会议记录存成随记，把需要跟进的事拆成待办，先让我看看清单。”
 - “查一下上次讨论的方案，把今天的结论追加到那条随记里。”
 
-[DeskBox 1.6.4](https://github.com/Tianyu199509/DeskBox/releases/tag/v1.6.4) 延续 1.6.3 的 27 个 MCP 工具，保留 1.6.2 的全部 8 个格子工具。升级后请重新发现工具，无需重建连接。
+[DeskBox 1.6.5](https://github.com/Tianyu199509/DeskBox/releases/tag/v1.6.5) 延续 1.6.4 的 27 个 MCP 工具，保留 1.6.2 的全部 8 个格子工具。升级后请重新发现工具，无需重建连接。
 
 旧版本按客户端实际列出的工具工作。缺少某项能力时保留可用功能，不自动升级或替换安装。查看[工具对照表](skills/deskbox-widget/references/TOOLS.md)。
 

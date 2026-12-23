@@ -14,7 +14,7 @@ The assistant needs local access and a client that supports stdio registration. 
 
 Try “Make a desktop widget and show me the preview before adding it.” Where supported, try “Save this meeting summary as a note and preview a list of follow-up tasks.”
 
-[DeskBox 1.6.4](https://github.com/Tianyu199509/DeskBox/releases/tag/v1.6.4) keeps all 27 MCP tools from 1.6.3, including all eight widget tools from 1.6.2. Refresh tool discovery after upgrading. Existing connections can stay in place.
+[DeskBox 1.6.5](https://github.com/Tianyu199509/DeskBox/releases/tag/v1.6.5) keeps all 27 MCP tools from 1.6.4, including all eight widget tools from 1.6.2. Refresh tool discovery after upgrading. Existing connections can stay in place.
 
 On older builds, use only the tools and arguments the connected client lists. Missing features do not trigger installation or replacement. See the [tool comparison](skills/deskbox-widget/references/TOOLS.md).
 

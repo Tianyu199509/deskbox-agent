@@ -1,6 +1,6 @@
 # DeskBox MCP tools
 
-Generated from DeskBox 1.6.4 by scripts/Sync-DeskBoxAgent.ps1. This local snapshot contains 27 tools.
+Generated from DeskBox 1.6.5 by scripts/Sync-DeskBoxAgent.ps1. This local snapshot contains 27 tools.
 Check the connected server with tools/list. A local build may be newer than the installed release.
 Use [tools.json](tools.json) for full schemas and annotations and [the baseline](baseline-1.6.2.json) for 1.6.2.
 
